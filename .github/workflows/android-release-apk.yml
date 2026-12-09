@@ -19,19 +19,44 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
         with:
-          java-version: "17"
+          java-version: "21"
           distribution: "temurin"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Accept Android SDK licenses and install SDK 36.1
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+              "platform-tools" \
+              "build-tools;36.0.0" \
+              "platforms;android-36" \
+              "platforms;android-36.1" || \
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
+              "platform-tools" \
+              "build-tools;36.0.0" \
+              "platforms;android-36" || true
+          fi
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.3.1"
+          cache-provider: "basic"
 
       - name: Prepare signing keystores
         shell: bash
@@ -41,7 +66,7 @@ jobs:
           SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ ! -f debug.keystore ]; then
-            keytool -genkeypair -v \
+            keytool -genkeypair -noprompt \
               -keystore debug.keystore \
               -storepass android \
               -alias androiddebugkey \
@@ -55,8 +80,8 @@ jobs:
             echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
           else
-            # Fallback release keystore for immediate direct-download APK builds
-            keytool -genkeypair -v \
+            rm -f my-upload-key.jks
+            keytool -genkeypair -noprompt \
               -keystore my-upload-key.jks \
               -storepass lumatext123 \
               -alias upload \
@@ -68,14 +93,11 @@ jobs:
           fi
           echo "KEYSTORE_PATH=${{ github.workspace }}/my-upload-key.jks" >> "$GITHUB_ENV"
 
-      - name: Make Gradle wrapper executable
-        run: chmod +x ./gradlew || true
-
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --no-daemon
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
 
       - name: Build Release APK
-        run: ./gradlew :app:assembleRelease --no-daemon
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
 
       - name: Stage APK for Release
         shell: bash
@@ -95,31 +117,32 @@ jobs:
           name: LumaTextExtractor-APK
           path: release-artifacts/LumaTextExtractor.apk
 
-      - name: Determine Release Tag
-        id: release_tag
+      - name: Publish GitHub Release with Direct APK Download Link
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           else
             TAG="v1.0.0-build.${GITHUB_RUN_NUMBER}"
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Publish GitHub Release with Direct APK Download Link
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.release_tag.outputs.tag }}
-          name: "LumaText Extractor ${{ steps.release_tag.outputs.tag }}"
-          body: |
-            ## LumaText Extractor (Android Native Kotlin + Compose)
-            100% offline on-device screen text extractor modeled after PowerToys Text Extractor.
+          NOTES=$(cat <<EOF
+          ## LumaText Extractor (Android Native Kotlin + Compose)
+          100% offline on-device screen text extractor modeled after PowerToys Text Extractor.
 
-            ### Direct APK Download
-            Download **`LumaTextExtractor.apk`** from Assets below (or via the permanent latest link):
-            `https://github.com/${{ github.repository }}/releases/latest/download/LumaTextExtractor.apk`
-          files: |
-            release-artifacts/LumaTextExtractor.apk
-          draft: false
-          prerelease: false
-          make_latest: true
+          ### Direct APK Download
+          Download **LumaTextExtractor.apk** from Assets below, or use the permanent latest download URL:
+          https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/LumaTextExtractor.apk
+          EOF
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-artifacts/LumaTextExtractor.apk --clobber
+          else
+            gh release create "$TAG" release-artifacts/LumaTextExtractor.apk \
+              --title "LumaText Extractor $TAG" \
+              --notes "$NOTES" \
+              --latest
+          fi
