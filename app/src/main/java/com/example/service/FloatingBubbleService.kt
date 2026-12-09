@@ -504,11 +504,13 @@ class FloatingBubbleService : Service() {
         actions.addView(
             createActionButton("Copy", Color.parseColor("#38E8FF"), Color.parseColor("#002026"), 1f) {
                 ClipboardAndShareHelper.copyText(this, editText.text.toString())
+                dismissFloatingResultWindow()
             }
         )
         actions.addView(
             createActionButton("Flat", Color.parseColor("#1A2436"), Color.parseColor("#F1F5FB"), 1f) {
                 ClipboardAndShareHelper.copyWithoutLineBreaks(this, editText.text.toString())
+                dismissFloatingResultWindow()
             }
         )
         actions.addView(

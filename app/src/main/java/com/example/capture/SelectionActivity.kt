@@ -123,6 +123,8 @@ class SelectionActivity : ComponentActivity() {
             return
         }
 
+        val startedFromApp = intent.getBooleanExtra(EXTRA_STARTED_FROM_APP, false)
+
         setContent {
             LumaTextTheme {
                 RegionSelectionScreen(
@@ -135,29 +137,41 @@ class SelectionActivity : ComponentActivity() {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                         }
                         startActivity(intent)
-                        finish()
+                        finishAndRemoveTask()
                     },
-                    onExtractionFinished = { payload, showFloating ->
+                    onExtractionFinished = { payload, autoCopyEnabled, showFloating ->
                         ScreenCaptureHolder.setLatestPayload(payload)
                         ScreenCaptureHolder.setBubbleVisible(true)
 
-                        if (showFloating && Settings.canDrawOverlays(this)) {
-                            FloatingBubbleService.showFloatingResult(
-                                context = this,
-                                text = payload.text,
-                                language = payload.language.displayName,
-                                durationMs = payload.durationMs,
-                                historyId = payload.historyId ?: -1L
-                            )
-                        } else {
-                            val intent = Intent(this, MainActivity::class.java).apply {
-                                putExtra(MainActivity.EXTRA_DESTINATION, MainActivity.DEST_RESULT)
-                                putExtra(MainActivity.EXTRA_HISTORY_ID, payload.historyId ?: -1L)
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        when {
+                            showFloating && Settings.canDrawOverlays(this) -> {
+                                // Show compact result overlay directly above the source app
+                                FloatingBubbleService.showFloatingResult(
+                                    context = this,
+                                    text = payload.text,
+                                    language = payload.language.displayName,
+                                    durationMs = payload.durationMs,
+                                    historyId = payload.historyId ?: -1L
+                                )
+                                finishToPreviousApp()
                             }
-                            startActivity(intent)
+
+                            autoCopyEnabled && !startedFromApp -> {
+                                // Text is already copied with toast; return immediately to the source app
+                                finishToPreviousApp()
+                            }
+
+                            else -> {
+                                val intent = Intent(this, MainActivity::class.java).apply {
+                                    putExtra(MainActivity.EXTRA_DESTINATION, MainActivity.DEST_RESULT)
+                                    putExtra(MainActivity.EXTRA_HISTORY_ID, payload.historyId ?: -1L)
+                                    putExtra(MainActivity.EXTRA_RETURN_TO_SOURCE_ON_COPY, !startedFromApp)
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                }
+                                startActivity(intent)
+                                finishAndRemoveTask()
+                            }
                         }
-                        finish()
                     }
                 )
             }
@@ -166,12 +180,22 @@ class SelectionActivity : ComponentActivity() {
 
     private fun finishAndRestoreBubble() {
         ScreenCaptureHolder.setBubbleVisible(true)
-        finish()
+        finishToPreviousApp()
+    }
+
+    private fun finishToPreviousApp() {
+        finishAndRemoveTask()
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
     }
 
     override fun onDestroy() {
         ScreenCaptureHolder.setBubbleVisible(true)
         super.onDestroy()
+    }
+
+    companion object {
+        const val EXTRA_STARTED_FROM_APP = "extra_started_from_app"
     }
 }
 
@@ -180,7 +204,7 @@ private fun RegionSelectionScreen(
     screenshot: Bitmap,
     onCancel: () -> Unit,
     onOpenSettingsForBengali: () -> Unit,
-    onExtractionFinished: (ExtractionPayload, Boolean) -> Unit
+    onExtractionFinished: (ExtractionPayload, Boolean, Boolean) -> Unit
 ) {
     val app = LumaTextApp.instance
     val scope = rememberCoroutineScope()
@@ -285,6 +309,7 @@ private fun RegionSelectionScreen(
                             durationMs = outcome.durationMs,
                             canRetryFullImage = true
                         ),
+                        autoCopy,
                         showFloatingResult
                     )
                 }

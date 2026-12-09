@@ -75,6 +75,7 @@ fun ResultScreen(
     onSave: () -> Unit,
     onRetryFullImage: () -> Unit,
     onPopOutFloatingWindow: () -> Unit,
+    onAfterCopy: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -241,7 +242,10 @@ fun ResultScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Button(
-                    onClick = { ClipboardAndShareHelper.copyText(context, state.text) },
+                    onClick = {
+                        ClipboardAndShareHelper.copyText(context, state.text)
+                        onAfterCopy()
+                    },
                     enabled = state.text.isNotBlank(),
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
@@ -263,7 +267,10 @@ fun ResultScreen(
                 }
 
                 FilledTonalButton(
-                    onClick = { ClipboardAndShareHelper.copyWithoutLineBreaks(context, state.text) },
+                    onClick = {
+                        ClipboardAndShareHelper.copyWithoutLineBreaks(context, state.text)
+                        onAfterCopy()
+                    },
                     enabled = state.text.isNotBlank(),
                     shape = RoundedCornerShape(16.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp),

@@ -43,7 +43,9 @@
             android:name=".capture.CapturePermissionActivity"
             android:excludeFromRecents="true"
             android:exported="false"
+            android:launchMode="singleInstance"
             android:noHistory="true"
+            android:taskAffinity=""
             android:theme="@style/Theme.LumaText.Transparent" />
 
         <activity
@@ -51,6 +53,8 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
             android:excludeFromRecents="true"
             android:exported="false"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
             android:theme="@style/Theme.LumaText.FullScreen" />
 
         <service

@@ -39,7 +39,7 @@ class CapturePermissionActivity : ComponentActivity() {
                 Toast.LENGTH_SHORT
             ).show()
         }
-        finish()
+        finishAndRemoveTask()
         @Suppress("DEPRECATION")
         overridePendingTransition(0, 0)
     }

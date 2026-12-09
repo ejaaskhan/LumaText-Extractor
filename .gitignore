@@ -17,3 +17,15 @@ local.properties
 .env
 debug.keystore
 .android-preview/
+
+# Exclude screenshots and temporary image attachments from repository commits
+/public/assets/aistudio/
+/public/
+screenshots/
+*.screenshot.png
+Screenshot_*.png
+Screenshot_*.jpg
+screenshot_*.png
+screenshot_*.jpg
+screen_*.png
+

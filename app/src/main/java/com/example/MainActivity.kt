@@ -86,6 +86,7 @@ private data class NavDestination(
 private data class PendingNavigationRequest(
     val destination: String,
     val historyId: Long,
+    val returnToSourceOnCopy: Boolean = false,
     val nonce: Long = System.nanoTime()
 )
 
@@ -104,7 +105,8 @@ class MainActivity : ComponentActivity() {
                 LumaTextRootApp(
                     viewModel = viewModel,
                     pendingNavigationFlow = pendingNavigation,
-                    onConsumeNavigation = { pendingNavigation.value = null }
+                    onConsumeNavigation = { pendingNavigation.value = null },
+                    onReturnToPreviousApp = { moveTaskToBack(true) }
                 )
             }
         }
@@ -119,7 +121,12 @@ class MainActivity : ComponentActivity() {
     private fun handleNavigationIntent(intent: Intent?) {
         val dest = intent?.getStringExtra(EXTRA_DESTINATION) ?: return
         val historyId = intent.getLongExtra(EXTRA_HISTORY_ID, -1L)
-        pendingNavigation.value = PendingNavigationRequest(destination = dest, historyId = historyId)
+        val returnToSource = intent.getBooleanExtra(EXTRA_RETURN_TO_SOURCE_ON_COPY, false)
+        pendingNavigation.value = PendingNavigationRequest(
+            destination = dest,
+            historyId = historyId,
+            returnToSourceOnCopy = returnToSource
+        )
     }
 
     companion object {
@@ -131,6 +138,7 @@ class MainActivity : ComponentActivity() {
 
         const val EXTRA_DESTINATION = "extra_destination"
         const val EXTRA_HISTORY_ID = "extra_history_id"
+        const val EXTRA_RETURN_TO_SOURCE_ON_COPY = "extra_return_to_source_on_copy"
 
         const val DEST_HOME = "dest_home"
         const val DEST_SETTINGS = "dest_settings"
@@ -142,7 +150,8 @@ class MainActivity : ComponentActivity() {
 private fun LumaTextRootApp(
     viewModel: MainViewModel,
     pendingNavigationFlow: MutableStateFlow<PendingNavigationRequest?>,
-    onConsumeNavigation: () -> Unit
+    onConsumeNavigation: () -> Unit,
+    onReturnToPreviousApp: () -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -161,6 +170,7 @@ private fun LumaTextRootApp(
 
     var permissionTick by remember { mutableIntStateOf(0) }
     var firstLaunchNotificationAsked by remember { mutableStateOf(false) }
+    var returnToSourceOnCopy by remember { mutableStateOf(false) }
 
     // Re-check overlay & notification permissions every time user returns from Android Settings
     DisposableEffect(lifecycleOwner) {
@@ -204,7 +214,9 @@ private fun LumaTextRootApp(
     ) { uri ->
         if (uri != null) {
             viewModel.loadImageUriForSelection(uri) {
-                val intent = Intent(context, SelectionActivity::class.java)
+                val intent = Intent(context, SelectionActivity::class.java).apply {
+                    putExtra(SelectionActivity.EXTRA_STARTED_FROM_APP, true)
+                }
                 context.startActivity(intent)
             }
         }
@@ -247,6 +259,7 @@ private fun LumaTextRootApp(
             }
 
             MainActivity.DEST_RESULT -> {
+                returnToSourceOnCopy = req.returnToSourceOnCopy
                 viewModel.openResultById(req.historyId)
                 navController.navigate("${MainActivity.ROUTE_RESULT}/${req.historyId}") {
                     launchSingleTop = true
@@ -503,7 +516,10 @@ private fun LumaTextRootApp(
                         }
                         ResultScreen(
                             state = resultState,
-                            onBack = { navController.popBackStack() },
+                            onBack = {
+                                returnToSourceOnCopy = false
+                                navController.popBackStack()
+                            },
                             onTextChange = viewModel::updateResultText,
                             onToggleEdit = viewModel::toggleEditMode,
                             onSave = viewModel::saveCurrentResult,
@@ -524,6 +540,13 @@ private fun LumaTextRootApp(
                                         durationMs = resultState.durationMs,
                                         historyId = resultState.historyId ?: -1L
                                     )
+                                }
+                            },
+                            onAfterCopy = {
+                                if (returnToSourceOnCopy) {
+                                    returnToSourceOnCopy = false
+                                    navController.popBackStack()
+                                    onReturnToPreviousApp()
                                 }
                             }
                         )
