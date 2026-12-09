@@ -1,0 +1,6 @@
+{
+  "name": "LumaText Extractor",
+  "description": "Offline on-device Android screen text extractor with floating bubble, MediaProjection region selection, ML Kit & Tesseract OCR, and PowerToys-grade layout formatting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,125 @@
+name: Build & Release LumaText Extractor APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Signed APK & Publish GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare signing keystores
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > my-upload-key.jks
+            echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            # Fallback release keystore for immediate direct-download APK builds
+            keytool -genkeypair -v \
+              -keystore my-upload-key.jks \
+              -storepass lumatext123 \
+              -alias upload \
+              -keypass lumatext123 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=LumaText Extractor,O=LumaText,C=US"
+            echo "STORE_PASSWORD=lumatext123" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=lumatext123" >> "$GITHUB_ENV"
+          fi
+          echo "KEYSTORE_PATH=${{ github.workspace }}/my-upload-key.jks" >> "$GITHUB_ENV"
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x ./gradlew || true
+
+      - name: Run unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Build Release APK
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Stage APK for Release
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "Release APK not found!"
+            exit 1
+          fi
+          cp "$APK_PATH" release-artifacts/LumaTextExtractor.apk
+          ls -lh release-artifacts/LumaTextExtractor.apk
+
+      - name: Upload APK as Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumaTextExtractor-APK
+          path: release-artifacts/LumaTextExtractor.apk
+
+      - name: Determine Release Tag
+        id: release_tag
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v1.0.0-build.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release with Direct APK Download Link
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_tag.outputs.tag }}
+          name: "LumaText Extractor ${{ steps.release_tag.outputs.tag }}"
+          body: |
+            ## LumaText Extractor (Android Native Kotlin + Compose)
+            100% offline on-device screen text extractor modeled after PowerToys Text Extractor.
+
+            ### Direct APK Download
+            Download **`LumaTextExtractor.apk`** from Assets below (or via the permanent latest link):
+            `https://github.com/${{ github.repository }}/releases/latest/download/LumaTextExtractor.apk`
+          files: |
+            release-artifacts/LumaTextExtractor.apk
+          draft: false
+          prerelease: false
+          make_latest: true
