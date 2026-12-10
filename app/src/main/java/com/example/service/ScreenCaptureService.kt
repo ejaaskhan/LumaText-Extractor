@@ -8,9 +8,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -19,7 +21,10 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
 import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -29,14 +34,19 @@ import com.example.LumaTextApp
 import com.example.MainActivity
 import com.example.R
 import com.example.capture.CapturePermissionActivity
+import com.example.capture.FrameValidator
 import com.example.capture.ScreenCaptureHolder
 import com.example.capture.SelectionActivity
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Foreground service with foregroundServiceType="mediaProjection" that captures a crisp
- * full-resolution screenshot using MediaProjection + ImageReader + VirtualDisplay and
- * hands it to SelectionActivity in memory.
+ * Foreground service with foregroundServiceType="mediaProjection" that reliably captures a crisp
+ * full-resolution screenshot on the very first attempt:
+ * - Waits cleanly for system consent dialog dismissal or bubble hide.
+ * - Filters out uncomposited all-black/empty initial SurfaceFlinger buffers.
+ * - Nudges SurfaceFlinger with a 1x1 transparent compositor tick when capturing static screens.
+ * - Uses per-session IDs and cancels all timers cleanly to eliminate cross-capture races.
  */
 class ScreenCaptureService : Service() {
 
@@ -46,12 +56,29 @@ class ScreenCaptureService : Service() {
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+
     private val isCapturing = AtomicBoolean(false)
+    private val captureSessionId = AtomicInteger(0)
+
+    private var pendingStartRunnable: Runnable? = null
+    private var nudgeRunnable1: Runnable? = null
+    private var nudgeRunnable2: Runnable? = null
+    private var fallbackAcceptRunnable: Runnable? = null
+    private var timeoutRunnable: Runnable? = null
+    private var nudgeRemoveRunnable: Runnable? = null
+    private var compositorNudgeView: View? = null
+
+    @Volatile
+    private var fallbackBlackBitmap: Bitmap? = null
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             mainHandler.post {
+                cancelPendingRunnables()
+                removeCompositorNudgeView()
                 releaseVirtualDisplay()
+                clearFallbackBitmap()
+                isCapturing.set(false)
                 mediaProjection = null
                 ScreenCaptureHolder.setProjectionActive(false)
                 ScreenCaptureHolder.setBubbleVisible(true)
@@ -83,7 +110,7 @@ class ScreenCaptureService : Service() {
                 if (resultCode == Activity.RESULT_OK && resultData != null) {
                     initProjection(resultCode, resultData)
                     if (captureImmediately) {
-                        scheduleScreenCapture()
+                        scheduleScreenCapture(fromFreshPermission = true)
                     }
                 } else {
                     stopSelf()
@@ -92,7 +119,7 @@ class ScreenCaptureService : Service() {
 
             ACTION_CAPTURE_NOW -> {
                 if (mediaProjection != null) {
-                    scheduleScreenCapture()
+                    scheduleScreenCapture(fromFreshPermission = false)
                 } else {
                     startActivity(CapturePermissionActivity.createIntent(this, captureImmediately = true))
                 }
@@ -121,6 +148,7 @@ class ScreenCaptureService : Service() {
     }
 
     private fun initProjection(resultCode: Int, data: Intent) {
+        cancelPendingRunnables()
         releaseVirtualDisplay()
         mediaProjection?.unregisterCallback(projectionCallback)
         mediaProjection?.stop()
@@ -136,93 +164,100 @@ class ScreenCaptureService : Service() {
         ScreenCaptureHolder.setProjectionActive(true)
     }
 
-    private fun scheduleScreenCapture() {
+    private fun scheduleScreenCapture(fromFreshPermission: Boolean) {
         if (!isCapturing.compareAndSet(false, true)) return
 
-        // Hide the floating bubble briefly so it never occludes text in the screenshot
+        cancelPendingRunnables()
+        clearFallbackBitmap()
+        val sessionId = captureSessionId.incrementAndGet()
+
+        // Hide the floating bubble so it never occludes text in the captured frame
         ScreenCaptureHolder.setBubbleVisible(false)
 
-        mainHandler.postDelayed({
-            performCaptureFrame()
-        }, 180L)
+        // Allow system consent dialog animation (340ms) or bubble hide (110ms) to fully settle
+        val settleDelayMs = if (fromFreshPermission) 340L else 110L
+        val startRunnable = Runnable {
+            if (sessionId == captureSessionId.get()) {
+                performCaptureFrame(sessionId)
+            }
+        }
+        pendingStartRunnable = startRunnable
+        mainHandler.postDelayed(startRunnable, settleDelayMs)
     }
 
-    private fun performCaptureFrame() {
+    private fun performCaptureFrame(sessionId: Int) {
         val projection = mediaProjection
         if (projection == null) {
-            isCapturing.set(false)
-            ScreenCaptureHolder.setBubbleVisible(true)
+            abortCapture(sessionId)
             startActivity(CapturePermissionActivity.createIntent(this, captureImmediately = true))
             return
         }
 
         val (width, height, densityDpi) = resolveDisplaySize()
         val handler = captureHandler ?: run {
-            isCapturing.set(false)
-            ScreenCaptureHolder.setBubbleVisible(true)
+            abortCapture(sessionId)
             return
         }
 
         try {
             releaseVirtualDisplay()
-            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 4)
             imageReader = reader
-            val frameCaptured = AtomicBoolean(false)
+            val frameAccepted = AtomicBoolean(false)
+            val blankFramesSeen = AtomicInteger(0)
 
             reader.setOnImageAvailableListener({ imgReader ->
-                if (!frameCaptured.compareAndSet(false, true)) return@setOnImageAvailableListener
+                if (sessionId != captureSessionId.get() || frameAccepted.get()) {
+                    drainAndDiscardImage(imgReader)
+                    return@setOnImageAvailableListener
+                }
+
                 val image = try {
                     imgReader.acquireLatestImage()
                 } catch (_: Exception) {
                     null
-                }
-                if (image == null) {
-                    frameCaptured.set(false)
-                    return@setOnImageAvailableListener
-                }
+                } ?: return@setOnImageAvailableListener
 
-                try {
-                    val plane = image.planes[0]
-                    val buffer = plane.buffer
-                    val pixelStride = plane.pixelStride
-                    val rowStride = plane.rowStride
-                    val rowPadding = rowStride - pixelStride * width
-                    val paddedWidth = width + rowPadding / pixelStride
-
-                    val paddedBitmap = Bitmap.createBitmap(
-                        paddedWidth,
-                        height,
-                        Bitmap.Config.ARGB_8888
-                    )
-                    paddedBitmap.copyPixelsFromBuffer(buffer)
-
-                    val finalBitmap = if (paddedWidth != width) {
-                        Bitmap.createBitmap(paddedBitmap, 0, 0, width, height).also {
-                            paddedBitmap.recycle()
-                        }
-                    } else {
-                        paddedBitmap
-                    }
-
-                    ScreenCaptureHolder.setCapturedBitmap(finalBitmap)
-                    mainHandler.post {
-                        releaseVirtualDisplay()
-                        isCapturing.set(false)
-                        launchSelectionScreen()
-                    }
+                val bitmap = try {
+                    extractBitmapFromImage(image)
                 } catch (e: Exception) {
                     mainHandler.post {
-                        releaseVirtualDisplay()
-                        isCapturing.set(false)
-                        ScreenCaptureHolder.setBubbleVisible(true)
-                        Toast.makeText(
-                            this,
-                            "Screen capture error: ${e.localizedMessage ?: "retry"}",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        if (sessionId == captureSessionId.get() && frameAccepted.compareAndSet(false, true)) {
+                            abortCapture(sessionId)
+                            Toast.makeText(
+                                this,
+                                "Screen capture error: ${e.localizedMessage ?: "retry"}",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                     }
+                    null
                 } finally {
-                    image.close()
+                    try {
+                        image.close()
+                    } catch (_: Exception) {
+                    }
+                } ?: return@setOnImageAvailableListener
+
+                if (!FrameValidator.isBlankOrBlack(bitmap)) {
+                    // Valid composited frame received!
+                    if (frameAccepted.compareAndSet(false, true)) {
+                        completeCaptureWithBitmap(sessionId, bitmap)
+                    } else if (!bitmap.isRecycled) {
+                        bitmap.recycle()
+                    }
+                } else {
+                    // Uncomposited initial black/empty SurfaceFlinger buffer: keep as fallback only,
+                    // nudge compositor to force an immediate VSync redraw, and wait for the real frame.
+                    storeFallbackBitmap(bitmap)
+                    val blankCount = blankFramesSeen.incrementAndGet()
+                    if (blankCount == 1 || blankCount == 3) {
+                        mainHandler.post {
+                            if (sessionId == captureSessionId.get() && !frameAccepted.get()) {
+                                triggerCompositorNudge(width, height, densityDpi)
+                            }
+                        }
+                    }
                 }
             }, handler)
 
@@ -237,16 +272,55 @@ class ScreenCaptureService : Service() {
                 handler
             )
 
-            // Safety timeout if no frame arrives within 2.5s
-            mainHandler.postDelayed({
-                if (isCapturing.compareAndSet(true, false)) {
-                    releaseVirtualDisplay()
-                    ScreenCaptureHolder.setBubbleVisible(true)
+            // Proactive compositor nudges ensure static screens emit a real VSync frame promptly
+            val nudge1 = Runnable {
+                if (sessionId == captureSessionId.get() && !frameAccepted.get()) {
+                    triggerCompositorNudge(width, height, densityDpi)
                 }
-            }, 2500L)
-        } catch (se: SecurityException) {
+            }
+            nudgeRunnable1 = nudge1
+            mainHandler.postDelayed(nudge1, 110L)
+
+            val nudge2 = Runnable {
+                if (sessionId == captureSessionId.get() && !frameAccepted.get()) {
+                    triggerCompositorNudge(width, height, densityDpi)
+                }
+            }
+            nudgeRunnable2 = nudge2
+            mainHandler.postDelayed(nudge2, 340L)
+
+            // If after 1.1s every frame is genuinely black (e.g. pure black screen or FLAG_SECURE),
+            // deliver the fallback frame gracefully rather than hanging.
+            val fallback = Runnable {
+                if (sessionId == captureSessionId.get() && !frameAccepted.get()) {
+                    val candidate = takeFallbackBitmap()
+                    if (candidate != null && frameAccepted.compareAndSet(false, true)) {
+                        completeCaptureWithBitmap(sessionId, candidate)
+                    }
+                }
+            }
+            fallbackAcceptRunnable = fallback
+            mainHandler.postDelayed(fallback, 1100L)
+
+            // Hard safety timeout only if zero frames arrive at all
+            val timeout = Runnable {
+                if (sessionId == captureSessionId.get() && frameAccepted.compareAndSet(false, true)) {
+                    abortCapture(sessionId)
+                    Toast.makeText(
+                        this,
+                        "Screen capture timed out. Please tap the bubble again.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            timeoutRunnable = timeout
+            mainHandler.postDelayed(timeout, 2800L)
+        } catch (_: SecurityException) {
             // Android 14+ single-use MediaProjection expired; smoothly re-request consent
+            cancelPendingRunnables()
+            removeCompositorNudgeView()
             releaseVirtualDisplay()
+            clearFallbackBitmap()
             mediaProjection?.stop()
             mediaProjection = null
             ScreenCaptureHolder.setProjectionActive(false)
@@ -254,11 +328,171 @@ class ScreenCaptureService : Service() {
             ScreenCaptureHolder.setBubbleVisible(true)
             startActivity(CapturePermissionActivity.createIntent(this, captureImmediately = true))
         } catch (e: Exception) {
-            releaseVirtualDisplay()
-            isCapturing.set(false)
-            ScreenCaptureHolder.setBubbleVisible(true)
+            abortCapture(sessionId)
             Toast.makeText(this, "Could not capture screen: ${e.message}", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private fun extractBitmapFromImage(image: Image): Bitmap? {
+        val imgWidth = image.width
+        val imgHeight = image.height
+        if (imgWidth <= 0 || imgHeight <= 0) return null
+
+        val plane = image.planes.firstOrNull() ?: return null
+        val buffer = plane.buffer
+        buffer.rewind()
+
+        val pixelStride = plane.pixelStride
+        val rowStride = plane.rowStride
+        if (pixelStride <= 0 || rowStride < pixelStride * imgWidth) return null
+
+        val rowPadding = rowStride - pixelStride * imgWidth
+        val paddedWidth = imgWidth + rowPadding / pixelStride
+
+        val paddedBitmap = Bitmap.createBitmap(
+            paddedWidth,
+            imgHeight,
+            Bitmap.Config.ARGB_8888
+        )
+        paddedBitmap.copyPixelsFromBuffer(buffer)
+
+        return if (paddedWidth != imgWidth) {
+            Bitmap.createBitmap(paddedBitmap, 0, 0, imgWidth, imgHeight).also {
+                paddedBitmap.recycle()
+            }
+        } else {
+            paddedBitmap
+        }
+    }
+
+    private fun drainAndDiscardImage(reader: ImageReader) {
+        try {
+            reader.acquireLatestImage()?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Forces SurfaceFlinger to execute an immediate VSync composition pass onto our VirtualDisplay
+     * even when the screen underneath is completely static, using a 1x1 invisible pixel view
+     * (zero visual impact) or a VirtualDisplay resize tick.
+     */
+    private fun triggerCompositorNudge(width: Int, height: Int, densityDpi: Int) {
+        if (Settings.canDrawOverlays(this)) {
+            removeCompositorNudgeView()
+            try {
+                val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                val nudgeView = View(this).apply {
+                    setBackgroundColor(Color.TRANSPARENT)
+                }
+                val params = WindowManager.LayoutParams(
+                    1,
+                    1,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = 0
+                    y = 0
+                }
+                wm.addView(nudgeView, params)
+                compositorNudgeView = nudgeView
+
+                val removeTask = Runnable { removeCompositorNudgeView() }
+                nudgeRemoveRunnable = removeTask
+                mainHandler.postDelayed(removeTask, 40L)
+                return
+            } catch (_: Exception) {
+                removeCompositorNudgeView()
+            }
+        }
+
+        // Fallback nudge when overlay permission is not granted
+        try {
+            virtualDisplay?.resize(width, height, densityDpi)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun removeCompositorNudgeView() {
+        nudgeRemoveRunnable?.let { mainHandler.removeCallbacks(it) }
+        nudgeRemoveRunnable = null
+        val view = compositorNudgeView ?: return
+        compositorNudgeView = null
+        try {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            wm.removeViewImmediate(view)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun storeFallbackBitmap(bitmap: Bitmap) {
+        synchronized(this) {
+            val prev = fallbackBlackBitmap
+            fallbackBlackBitmap = bitmap
+            if (prev != null && prev !== bitmap && !prev.isRecycled) {
+                prev.recycle()
+            }
+        }
+    }
+
+    private fun takeFallbackBitmap(): Bitmap? {
+        synchronized(this) {
+            val bmp = fallbackBlackBitmap
+            fallbackBlackBitmap = null
+            return if (bmp != null && !bmp.isRecycled) bmp else null
+        }
+    }
+
+    private fun clearFallbackBitmap() {
+        synchronized(this) {
+            val prev = fallbackBlackBitmap
+            fallbackBlackBitmap = null
+            if (prev != null && !prev.isRecycled) {
+                prev.recycle()
+            }
+        }
+    }
+
+    private fun completeCaptureWithBitmap(sessionId: Int, bitmap: Bitmap) {
+        ScreenCaptureHolder.setCapturedBitmap(bitmap)
+        mainHandler.post {
+            if (sessionId != captureSessionId.get()) return@post
+            cancelPendingRunnables()
+            removeCompositorNudgeView()
+            clearFallbackBitmap()
+            releaseVirtualDisplay()
+            isCapturing.set(false)
+            launchSelectionScreen()
+        }
+    }
+
+    private fun abortCapture(sessionId: Int) {
+        if (sessionId != captureSessionId.get()) return
+        cancelPendingRunnables()
+        removeCompositorNudgeView()
+        clearFallbackBitmap()
+        releaseVirtualDisplay()
+        isCapturing.set(false)
+        ScreenCaptureHolder.setBubbleVisible(true)
+    }
+
+    private fun cancelPendingRunnables() {
+        pendingStartRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingStartRunnable = null
+        nudgeRunnable1?.let { mainHandler.removeCallbacks(it) }
+        nudgeRunnable1 = null
+        nudgeRunnable2?.let { mainHandler.removeCallbacks(it) }
+        nudgeRunnable2 = null
+        fallbackAcceptRunnable?.let { mainHandler.removeCallbacks(it) }
+        fallbackAcceptRunnable = null
+        timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        timeoutRunnable = null
+        nudgeRemoveRunnable?.let { mainHandler.removeCallbacks(it) }
+        nudgeRemoveRunnable = null
     }
 
     private fun launchSelectionScreen() {
@@ -297,7 +531,12 @@ class ScreenCaptureService : Service() {
     }
 
     private fun teardownAll() {
+        captureSessionId.incrementAndGet()
+        cancelPendingRunnables()
+        removeCompositorNudgeView()
+        clearFallbackBitmap()
         releaseVirtualDisplay()
+        isCapturing.set(false)
         try {
             mediaProjection?.unregisterCallback(projectionCallback)
             mediaProjection?.stop()

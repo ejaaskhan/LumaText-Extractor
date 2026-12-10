@@ -111,71 +111,90 @@ private enum class DragMode {
  */
 class SelectionActivity : ComponentActivity() {
 
+    private var activeBitmapState = mutableStateOf<Bitmap?>(null)
+    private var startedFromAppState = mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        val bitmap = ScreenCaptureHolder.getCapturedBitmap()
-        if (bitmap == null) {
+        if (!refreshFromHolder(intent)) {
             ScreenCaptureHolder.setBubbleVisible(true)
             Toast.makeText(this, "No screenshot available to extract.", Toast.LENGTH_SHORT).show()
-            finish()
+            finishToPreviousApp()
             return
         }
 
-        val startedFromApp = intent.getBooleanExtra(EXTRA_STARTED_FROM_APP, false)
-
         setContent {
             LumaTextTheme {
-                RegionSelectionScreen(
-                    screenshot = bitmap,
-                    onCancel = { finishAndRestoreBubble() },
-                    onOpenSettingsForBengali = {
-                        ScreenCaptureHolder.setBubbleVisible(true)
-                        val intent = Intent(this, MainActivity::class.java).apply {
-                            putExtra(MainActivity.EXTRA_DESTINATION, MainActivity.DEST_SETTINGS)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        }
-                        startActivity(intent)
-                        finishAndRemoveTask()
-                    },
-                    onExtractionFinished = { payload, autoCopyEnabled, showFloating ->
-                        ScreenCaptureHolder.setLatestPayload(payload)
-                        ScreenCaptureHolder.setBubbleVisible(true)
-
-                        when {
-                            showFloating && Settings.canDrawOverlays(this) -> {
-                                // Show compact result overlay directly above the source app
-                                FloatingBubbleService.showFloatingResult(
-                                    context = this,
-                                    text = payload.text,
-                                    language = payload.language.displayName,
-                                    durationMs = payload.durationMs,
-                                    historyId = payload.historyId ?: -1L
-                                )
-                                finishToPreviousApp()
+                val currentBitmap = activeBitmapState.value
+                val startedFromApp = startedFromAppState.value
+                if (currentBitmap != null && !currentBitmap.isRecycled) {
+                    RegionSelectionScreen(
+                        screenshot = currentBitmap,
+                        onCancel = { finishAndRestoreBubble() },
+                        onOpenSettingsForBengali = {
+                            ScreenCaptureHolder.setBubbleVisible(true)
+                            val intent = Intent(this, MainActivity::class.java).apply {
+                                putExtra(MainActivity.EXTRA_DESTINATION, MainActivity.DEST_SETTINGS)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                             }
+                            startActivity(intent)
+                            finishAndRemoveTask()
+                        },
+                        onExtractionFinished = { payload, autoCopyEnabled, showFloating ->
+                            ScreenCaptureHolder.setLatestPayload(payload)
+                            ScreenCaptureHolder.setBubbleVisible(true)
 
-                            autoCopyEnabled && !startedFromApp -> {
-                                // Text is already copied with toast; return immediately to the source app
-                                finishToPreviousApp()
-                            }
-
-                            else -> {
-                                val intent = Intent(this, MainActivity::class.java).apply {
-                                    putExtra(MainActivity.EXTRA_DESTINATION, MainActivity.DEST_RESULT)
-                                    putExtra(MainActivity.EXTRA_HISTORY_ID, payload.historyId ?: -1L)
-                                    putExtra(MainActivity.EXTRA_RETURN_TO_SOURCE_ON_COPY, !startedFromApp)
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            when {
+                                showFloating && Settings.canDrawOverlays(this) -> {
+                                    // Show compact result overlay directly above the source app
+                                    FloatingBubbleService.showFloatingResult(
+                                        context = this,
+                                        text = payload.text,
+                                        language = payload.language.displayName,
+                                        durationMs = payload.durationMs,
+                                        historyId = payload.historyId ?: -1L
+                                    )
+                                    finishToPreviousApp()
                                 }
-                                startActivity(intent)
-                                finishAndRemoveTask()
+
+                                autoCopyEnabled && !startedFromApp -> {
+                                    // Text is already copied with toast; return immediately to the source app
+                                    finishToPreviousApp()
+                                }
+
+                                else -> {
+                                    val intent = Intent(this, MainActivity::class.java).apply {
+                                        putExtra(MainActivity.EXTRA_DESTINATION, MainActivity.DEST_RESULT)
+                                        putExtra(MainActivity.EXTRA_HISTORY_ID, payload.historyId ?: -1L)
+                                        putExtra(MainActivity.EXTRA_RETURN_TO_SOURCE_ON_COPY, !startedFromApp)
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                    }
+                                    startActivity(intent)
+                                    finishAndRemoveTask()
+                                }
                             }
                         }
-                    }
-                )
+                    )
+                }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (!refreshFromHolder(intent)) {
+            finishAndRestoreBubble()
+        }
+    }
+
+    private fun refreshFromHolder(intent: Intent?): Boolean {
+        val bitmap = ScreenCaptureHolder.getCapturedBitmap() ?: return false
+        activeBitmapState.value = bitmap
+        startedFromAppState.value = intent?.getBooleanExtra(EXTRA_STARTED_FROM_APP, false) ?: false
+        return true
     }
 
     private fun finishAndRestoreBubble() {
